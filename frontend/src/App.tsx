@@ -168,7 +168,7 @@ export default function App() {
   const handleExportDismiss = useCallback(() => setExportOpen(false), []);
 
   const handleExportConfirm = useCallback(
-    async (options: ExportOptions) => {
+    async (options: ExportOptions, headerImageBase64?: string) => {
       if (correctedText === "") {
         return;
       }
@@ -178,7 +178,11 @@ export default function App() {
       setExportError("");
 
       try {
-        const file = await requestDocxExport(correctedText, options);
+        const file = await requestDocxExport(
+          correctedText,
+          options,
+          headerImageBase64,
+        );
         downloadBlob(file, EXPORT_FILENAME);
         setExportState("idle");
       } catch (error) {

@@ -171,6 +171,8 @@ export interface ExportOptions {
   page_numbers: boolean;
   page_number_position: ExportPageNumberPosition;
   page_border: boolean;
+  /** Optional Base64 PNG/JPEG letterhead, without a data-URL prefix. */
+  header_image_base64?: string | null;
 }
 
 /** The spec's defaults; an untouched settings form sends exactly these. */
@@ -195,14 +197,21 @@ export const DEFAULT_EXPORT_OPTIONS: ExportOptions = {
 export async function requestDocxExport(
   text: string,
   options: ExportOptions,
+  headerImageBase64?: string | null,
 ): Promise<Blob> {
+  // The new field is omitted entirely unless an image is selected, so a plain
+  // export sends exactly the body it sent before the feature existed.
+  const body =
+    headerImageBase64 != null && headerImageBase64 !== ""
+      ? { text, options: { ...options, header_image_base64: headerImageBase64 } }
+      : { text, options };
   let response: Response;
 
   try {
     response = await fetch(`${apiBaseUrl()}${EXPORT_DOCX_PATH}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, options }),
+      body: JSON.stringify(body),
     });
   } catch {
     throw new CorrectionApiError("NETWORK_ERROR", NETWORK_ERROR_MESSAGE);

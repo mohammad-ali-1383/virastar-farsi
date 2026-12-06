@@ -98,6 +98,16 @@ class TextTooLongError(CorrectionError):
     message = "متن واردشده بیش از حداکثر مجاز است."
 
 
+class InvalidHeaderImageError(CorrectionError):
+    """The optional Word header image is malformed, unsupported, or too large."""
+
+    code = INVALID_INPUT
+    http_status = status.HTTP_400_BAD_REQUEST
+    message = (
+        "تصویر سربرگ نامعتبر است؛ فقط تصویر PNG یا JPEG با حجم حداکثر ۲ مگابایت پذیرفته می‌شود."
+    )
+
+
 class ProviderUnavailableError(CorrectionError):
     """The LLM provider could not be reached or returned a server error."""
 

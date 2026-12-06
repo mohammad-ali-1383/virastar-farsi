@@ -95,6 +95,13 @@ class ExportOptions(BaseModel):
         strict=True,
         description="Draw a thin single-line border around the page.",
     )
+    header_image_base64: str | None = Field(
+        default=None,
+        description=(
+            "Optional Base64-encoded PNG or JPEG letterhead image, without a "
+            "data-URL prefix, repeated in the section header on every page."
+        ),
+    )
 
 
 class ExportDocxRequest(BaseModel):

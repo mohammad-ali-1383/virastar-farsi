@@ -7,14 +7,22 @@
  * failed export never downloads anything.
  */
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
 import { STYLE_PRESERVE_LABEL } from "./StyleDialog";
 import { DEFAULT_EXPORT_OPTIONS, EXPORT_FILENAME, type ExportOptions } from "./api";
-import { EXPORT_CONFIRM_LABEL, EXPORT_DIALOG_TITLE } from "./ExportSettingsDialog";
+import {
+  EXPORT_CONFIRM_LABEL,
+  EXPORT_DIALOG_TITLE,
+  HEADER_IMAGE_LABEL,
+  HEADER_IMAGE_MAX_BYTES,
+  HEADER_IMAGE_REMOVE_LABEL,
+  HEADER_IMAGE_SIZE_MESSAGE,
+  HEADER_IMAGE_TYPE_MESSAGE,
+} from "./ExportSettingsDialog";
 
 const USER_TEXT = "سلام این یک متن ازمایشی است";
 const CORRECTED_TEXT = "سلام، این یک متن آزمایشی است.";
@@ -88,6 +96,19 @@ function exportBody(): { text: string; options: ExportOptions } {
 
 function anchorElement(): HTMLAnchorElement {
   return clickSpy.mock.instances[0] as unknown as HTMLAnchorElement;
+}
+
+function headerImageInput(): HTMLInputElement {
+  return screen.getByLabelText(HEADER_IMAGE_LABEL) as HTMLInputElement;
+}
+
+/** A small file whose bytes encode to the Base64 string "AQID". */
+function headerImageFile(
+  name = "letterhead.png",
+  type = "image/png",
+  bytes: number[] | Uint8Array = [1, 2, 3],
+): File {
+  return new File([new Uint8Array(bytes)], name, { type });
 }
 
 describe("Word export flow", () => {
@@ -263,6 +284,110 @@ describe("Word export flow", () => {
     expect(alert.textContent).toContain("متن ارسالی نامعتبر است.");
     expect(clickSpy).not.toHaveBeenCalled();
     expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("sends the selected letterhead as Base64 options without touching correction", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await showCorrectedResult(user);
+    await openExportSettings(user);
+
+    await user.upload(headerImageInput(), headerImageFile());
+
+    expect(await screen.findByText("letterhead.png")).toBeTruthy();
+    const preview = screen.getByAltText(
+      "پیش‌نمای letterhead.png",
+    ) as HTMLImageElement;
+    expect(preview.src).toBe("data:image/png;base64,AQID");
+
+    await user.click(screen.getByRole("button", { name: EXPORT_CONFIRM_LABEL }));
+
+    await waitFor(() => expect(exportCall()).toBeDefined());
+    expect(exportBody()).toEqual({
+      text: CORRECTED_TEXT,
+      options: { ...DEFAULT_EXPORT_OPTIONS, header_image_base64: "AQID" },
+    });
+
+    // The image is only part of the export request, never the correction one.
+    const correctionCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/api/v1/correct"),
+    ) as [string, RequestInit];
+    expect(JSON.parse(String(correctionCall[1].body))).toEqual({
+      text: USER_TEXT,
+      style: "preserve",
+    });
+
+    await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1));
+  });
+
+  it("removes the selected letterhead before exporting", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await showCorrectedResult(user);
+    await openExportSettings(user);
+
+    await user.upload(headerImageInput(), headerImageFile());
+    expect(await screen.findByText("letterhead.png")).toBeTruthy();
+
+    await user.click(
+      screen.getByRole("button", { name: HEADER_IMAGE_REMOVE_LABEL }),
+    );
+
+    expect(screen.queryByText("letterhead.png")).toBeNull();
+    expect(screen.queryByAltText(/پیش‌نمای/)).toBeNull();
+    expect(headerImageInput().value).toBe("");
+
+    await user.click(screen.getByRole("button", { name: EXPORT_CONFIRM_LABEL }));
+
+    await waitFor(() => expect(exportCall()).toBeDefined());
+    expect(exportBody()).toEqual({
+      text: CORRECTED_TEXT,
+      options: DEFAULT_EXPORT_OPTIONS,
+    });
+    expect(exportBody().options).not.toHaveProperty("header_image_base64");
+  });
+
+  it("rejects an unsupported image type with a Persian message", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await showCorrectedResult(user);
+    await openExportSettings(user);
+
+    // The accept attribute filters a real picker, so bypass it to exercise the
+    // handler's own format validation.
+    fireEvent.change(headerImageInput(), {
+      target: { files: [headerImageFile("letterhead.gif", "image/gif")] },
+    });
+
+    expect(await screen.findByText(HEADER_IMAGE_TYPE_MESSAGE)).toBeTruthy();
+    expect(screen.queryByAltText(/پیش‌نمای/)).toBeNull();
+    expect(headerImageInput().getAttribute("aria-invalid")).toBe("true");
+
+    // A rejected file never becomes part of the request.
+    await user.click(screen.getByRole("button", { name: EXPORT_CONFIRM_LABEL }));
+    await waitFor(() => expect(exportCall()).toBeDefined());
+    expect(exportBody().options).not.toHaveProperty("header_image_base64");
+  });
+
+  it("rejects an oversized image with a Persian message", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await showCorrectedResult(user);
+    await openExportSettings(user);
+
+    const oversized = headerImageFile(
+      "large.png",
+      "image/png",
+      new Uint8Array(HEADER_IMAGE_MAX_BYTES + 1),
+    );
+    await user.upload(headerImageInput(), oversized);
+
+    expect(await screen.findByText(HEADER_IMAGE_SIZE_MESSAGE)).toBeTruthy();
+    expect(screen.queryByAltText(/پیش‌نمای/)).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: EXPORT_CONFIRM_LABEL }));
+    await waitFor(() => expect(exportCall()).toBeDefined());
+    expect(exportBody().options).not.toHaveProperty("header_image_base64");
   });
 
   it("dismissing with Escape, backdrop, or close sends nothing", async () => {
