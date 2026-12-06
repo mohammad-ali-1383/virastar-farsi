@@ -28,6 +28,8 @@ disk and no provider (LLM) is involved.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Sequence
 from io import BytesIO
 from typing import Final
@@ -35,13 +37,15 @@ from typing import Final
 from docx import Document
 from docx.document import Document as DocumentType
 from docx.enum.section import WD_ORIENT
+from docx.image.image import Image as DocxImage
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.oxml.text.font import CT_RPr
 from docx.section import Section
-from docx.shared import Cm, Length
+from docx.shared import Cm, Emu, Length
 from docx.text.paragraph import Paragraph
 
+from app.errors import InvalidHeaderImageError
 from app.schemas import ExportOptions
 
 # Public response metadata (`word-export-spec.md` → Response).
@@ -73,6 +77,20 @@ JUSTIFICATION: Final[dict[str, str]] = {
     "justify": "both",
     "center": "center",
 }
+
+# Optional letterhead image (`word-export-spec.md` → Optional Custom Image Header).
+# The limit applies to the decoded bytes; the encoded length is checked first so
+# an oversized payload is rejected before it is decoded into memory.
+HEADER_IMAGE_MAX_BYTES: Final = 2 * 1024 * 1024
+_HEADER_IMAGE_MAX_ENCODED_LENGTH: Final = 4 * ((HEADER_IMAGE_MAX_BYTES + 2) // 3)
+_PNG_SIGNATURE: Final = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE: Final = b"\xff\xd8\xff"
+
+# The header image sits below the top page edge and above a body area that must
+# keep enough room for the corrected text.
+HEADER_DISTANCE: Final = Cm(1.25)
+HEADER_BODY_GAP: Final = Cm(0.5)
+MIN_BODY_HEIGHT: Final = Cm(4)
 
 # A thin single line: 4 eighths of a point, 24 pt away from the page edge.
 PAGE_BORDER_SIZE = "4"
@@ -194,6 +212,100 @@ def _format_run_properties(rPr: CT_RPr, *, font: str, font_size_pt: int) -> None
 
     _enable_toggle(rPr, "w:rtl", _RPR_ORDER)
     _get_or_add_child(rPr, "w:lang", _RPR_ORDER).set(qn("w:bidi"), BIDI_LANGUAGE)
+
+
+# --- Optional header image -------------------------------------------------- #
+
+
+def _decode_header_image(value: str | None) -> bytes | None:
+    """Validate and decode the optional Base64 letterhead image.
+
+    ``None``, an omitted field, and an empty string all mean "no image". The
+    format is detected from the decoded bytes, never from a filename or a
+    client-supplied content type. Any failure raises the documented invalid
+    input error with a sanitized internal detail that never contains image data.
+    """
+    if value is None:
+        return None
+
+    encoded = value.strip()
+    if not encoded:
+        return None
+
+    if len(encoded) > _HEADER_IMAGE_MAX_ENCODED_LENGTH:
+        raise InvalidHeaderImageError("encoded header image exceeds the size limit")
+
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise InvalidHeaderImageError("header image is not valid base64") from exc
+
+    if len(data) > HEADER_IMAGE_MAX_BYTES:
+        raise InvalidHeaderImageError("decoded header image exceeds the size limit")
+
+    if not (data.startswith(_PNG_SIGNATURE) or data.startswith(_JPEG_SIGNATURE)):
+        raise InvalidHeaderImageError("header image is not PNG or JPEG")
+
+    try:
+        image = DocxImage.from_blob(data)
+    except Exception as exc:  # any malformed header must become a clean 400
+        raise InvalidHeaderImageError(
+            f"header image could not be decoded ({type(exc).__name__})"
+        ) from exc
+
+    if image.content_type not in ("image/png", "image/jpeg"):
+        raise InvalidHeaderImageError("header image is not PNG or JPEG")
+
+    return data
+
+
+def _add_header_image(
+    section: Section,
+    *,
+    options: ExportOptions,
+    image_bytes: bytes,
+) -> None:
+    """Place the letterhead in the section header, centered and proportional.
+
+    The image is written once to the real header part, so Word repeats it on
+    every page of the section. It is scaled to the usable page width (and, for
+    an extremely tall image, to the available page height) without distortion;
+    the top margin is increased only when the image would otherwise reach into
+    the body text.
+    """
+    image = DocxImage.from_blob(image_bytes)
+
+    section.header.is_linked_to_previous = False
+    paragraph = section.header.paragraphs[0]
+    _apply_paragraph_format(
+        paragraph,
+        justification="center",
+        font=options.font,
+        font_size_pt=options.font_size,
+    )
+
+    usable_width = section.page_width - section.left_margin - section.right_margin
+    usable_height = (
+        section.page_height
+        - section.bottom_margin
+        - HEADER_DISTANCE
+        - HEADER_BODY_GAP
+        - MIN_BODY_HEIGHT
+    )
+    scale = min(
+        1.0,
+        usable_width / image.width,
+        usable_height / image.height,
+    )
+    width = Emu(int(round(image.width * scale)))
+
+    run = paragraph.add_run()
+    shape = run.add_picture(BytesIO(image_bytes), width=width)
+
+    section.header_distance = HEADER_DISTANCE
+    required_top_margin = HEADER_DISTANCE + shape.height + HEADER_BODY_GAP
+    if section.top_margin < required_top_margin:
+        section.top_margin = required_top_margin
 
 
 # --- Document structure ----------------------------------------------------- #
@@ -392,6 +504,10 @@ class DocxExportService:
 
         section = document.sections[0]
         _configure_section(section, options)
+
+        header_image = _decode_header_image(options.header_image_base64)
+        if header_image is not None:
+            _add_header_image(section, options=options, image_bytes=header_image)
 
         for line in _split_paragraphs(text):
             paragraph = document.add_paragraph()

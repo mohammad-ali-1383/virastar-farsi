@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import struct
 import zipfile
+import zlib
 
 import pytest
 from docx import Document
@@ -14,7 +17,7 @@ from docx.oxml.ns import qn
 from fastapi.testclient import TestClient
 
 from app.config import settings
-from app.errors import INVALID_INPUT, TEXT_TOO_LONG
+from app.errors import INVALID_INPUT, TEXT_TOO_LONG, InvalidHeaderImageError
 from app.main import app
 from app.services.docx_export import (
     DOCX_MEDIA_TYPE,
@@ -28,6 +31,16 @@ EXPORT_URL = "/api/v1/export-docx"
 PERSIAN_TEXT = "سلام، این یک متن آزمایشی است.\nخط دوم"
 
 TEXT_TOO_LONG_MESSAGE = "متن واردشده بیش از حداکثر مجاز است."
+
+HEADER_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+
+# A valid 1x1 PNG and a valid 1x1 JPEG, used where only the format matters.
+PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+JPEG_1X1 = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+)
 
 
 # --- Helpers --------------------------------------------------------------- #
@@ -60,6 +73,44 @@ def _run_properties(paragraph) -> list:
 
 def _value(element) -> str:
     return element.get(qn("w:val"))
+
+
+def _png(width: int, height: int) -> bytes:
+    """Build a valid RGB PNG with the given pixel dimensions."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        checksum = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(pixels))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _encoded(image_bytes: bytes) -> str:
+    return base64.b64encode(image_bytes).decode("ascii")
+
+
+def _header_names(content: bytes) -> list[str]:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return [name for name in archive.namelist() if name.startswith("word/header")]
+
+
+def _header_xml(content: bytes):
+    names = _header_names(content)
+    assert len(names) == 1
+    return _xml(content, names[0])
+
+
+def _header_drawing_extent(content: bytes) -> tuple[int, int]:
+    extent = _header_xml(content).find(".//" + qn("wp:extent"))
+    assert extent is not None
+    return int(extent.get("cx")), int(extent.get("cy"))
 
 
 # --- Success path ---------------------------------------------------------- #
@@ -184,6 +235,7 @@ def test_omitting_options_uses_the_documented_defaults() -> None:
     assert options.page_numbers is True
     assert options.page_number_position == "center"
     assert options.page_border is False
+    assert options.header_image_base64 is None
 
 
 @pytest.mark.parametrize(
@@ -325,6 +377,227 @@ def test_page_border_is_added_only_when_requested(client: TestClient) -> None:
 
     plain_section = _xml(plain.content).find(qn("w:body")).find(qn("w:sectPr"))
     assert plain_section.find(qn("w:pgBorders")) is None
+
+
+# --- Optional letterhead image -------------------------------------------- #
+
+
+def _media_names(content: bytes) -> list[str]:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return [name for name in archive.namelist() if name.startswith("word/media/")]
+
+
+def test_export_without_header_image_has_no_header_and_no_extra_spacing(
+    client: TestClient,
+) -> None:
+    response = _post(client, text=PERSIAN_TEXT)
+
+    assert response.status_code == 200
+    assert _header_names(response.content) == []
+    assert _media_names(response.content) == []
+
+    section = Document(io.BytesIO(response.content)).sections[0]
+    assert round(section.top_margin.cm, 2) == 2.5
+    assert round(section.left_margin.cm, 2) == 2.5
+    assert round(section.right_margin.cm, 2) == 2.5
+    assert round(section.bottom_margin.cm, 2) == 2.5
+
+
+@pytest.mark.parametrize(
+    "header_image",
+    [pytest.param(None, id="null"), pytest.param("", id="empty-string")],
+)
+def test_null_and_empty_header_image_behave_like_no_image(
+    client: TestClient, header_image: str | None
+) -> None:
+    plain = _post(client, text=PERSIAN_TEXT)
+    without_image = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": header_image},
+    )
+
+    assert without_image.status_code == 200
+    assert _header_names(without_image.content) == []
+    assert _media_names(without_image.content) == []
+
+    plain_section = Document(io.BytesIO(plain.content)).sections[0]
+    image_section = Document(io.BytesIO(without_image.content)).sections[0]
+    assert image_section.top_margin == plain_section.top_margin
+    assert image_section.bottom_margin == plain_section.bottom_margin
+    assert image_section.left_margin == plain_section.left_margin
+    assert image_section.right_margin == plain_section.right_margin
+
+
+@pytest.mark.parametrize(
+    ("image", "extension"),
+    [
+        pytest.param(PNG_1X1, ".png", id="png"),
+        pytest.param(JPEG_1X1, ".jpg", id="jpeg"),
+    ],
+)
+def test_png_and_jpeg_are_embedded_in_the_section_header(
+    client: TestClient, image: bytes, extension: str
+) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": _encoded(image)},
+    )
+
+    assert response.status_code == 200
+    header = _header_xml(response.content)
+    assert header.find(".//" + qn("w:drawing")) is not None
+    assert header.find(".//" + qn("a:blip")) is not None
+
+    media = _media_names(response.content)
+    assert len(media) == 1
+    assert media[0].endswith(extension)
+
+
+def test_header_image_is_in_the_header_and_not_the_body(client: TestClient) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": _encoded(PNG_1X1)},
+    )
+
+    body = _xml(response.content).find(qn("w:body"))
+    assert body.find(".//" + qn("w:drawing")) is None
+
+    # The section references the header part, so Word repeats it on every page.
+    header_references = body.find(qn("w:sectPr")).findall(qn("w:headerReference"))
+    assert len(header_references) == 1
+
+    document = Document(io.BytesIO(response.content))
+    assert [paragraph.text for paragraph in document.paragraphs] == [
+        "سلام، این یک متن آزمایشی است.",
+        "خط دوم",
+    ]
+
+
+def test_wide_header_image_fits_the_usable_width_with_its_aspect_ratio(
+    client: TestClient,
+) -> None:
+    # 4:1, larger than the usable width at its natural 96 dpi size.
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": _encoded(_png(4000, 1000))},
+    )
+
+    section = Document(io.BytesIO(response.content)).sections[0]
+    usable_width = section.page_width - section.left_margin - section.right_margin
+    width, height = _header_drawing_extent(response.content)
+
+    assert width <= usable_width
+    assert abs(width - usable_width) <= 2  # scaled to the full usable width
+    assert round(height / width, 2) == round(1000 / 4000, 2)
+
+
+def test_tall_header_image_reserves_space_and_preserves_selected_margins(
+    client: TestClient,
+) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={
+            "header_image_base64": _encoded(_png(1000, 4000)),
+            "margins": "wide",
+        },
+    )
+
+    section = Document(io.BytesIO(response.content)).sections[0]
+    assert section.top_margin > section.bottom_margin
+    assert round(section.bottom_margin.cm, 2) == 3.5
+    assert round(section.left_margin.cm, 2) == 3.5
+    assert round(section.right_margin.cm, 2) == 3.5
+
+
+def test_letterhead_keeps_page_numbers_page_border_and_rtl(client: TestClient) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={
+            "header_image_base64": _encoded(PNG_1X1),
+            "page_border": True,
+            "page_number_position": "right",
+        },
+    )
+
+    footer = _footer_xml(response.content)
+    instructions = footer.findall(".//" + qn("w:instrText"))
+    assert [element.text.strip() for element in instructions] == ["PAGE"]
+    footer_paragraph = footer.findall(qn("w:p"))[0]
+    assert _value(footer_paragraph.find(qn("w:pPr")).find(qn("w:jc"))) == "start"
+
+    section_properties = (
+        _xml(response.content).find(qn("w:body")).find(qn("w:sectPr"))
+    )
+    assert section_properties.find(qn("w:bidi")) is not None
+    assert section_properties.find(qn("w:pgBorders")) is not None
+
+    for paragraph in _body_paragraphs(response.content):
+        assert paragraph.find(qn("w:pPr")).find(qn("w:bidi")) is not None
+        for rPr in _run_properties(paragraph):
+            assert rPr.find(qn("w:rtl")) is not None
+            assert rPr.find(qn("w:szCs")) is not None
+
+
+@pytest.mark.parametrize(
+    "header_image",
+    [
+        pytest.param("not-valid-base64!!!", id="invalid-base64"),
+        pytest.param(
+            "data:image/png;base64," + _encoded(PNG_1X1), id="data-url-prefix"
+        ),
+        pytest.param(_encoded(b"GIF89a"), id="gif"),
+        pytest.param(_encoded(b"%PDF-1.7"), id="pdf"),
+        pytest.param(_encoded(b"\x89PNG\r\n\x1a\nbroken"), id="malformed-png"),
+        pytest.param(
+            _encoded(JPEG_1X1[:20]), id="truncated-jpeg"
+        ),
+        pytest.param(
+            _encoded(b"\x89PNG\r\n\x1a\n" + b"\x00" * HEADER_IMAGE_MAX_BYTES),
+            id="oversized",
+        ),
+    ],
+)
+def test_invalid_header_images_are_rejected_safely(
+    client: TestClient, header_image: str
+) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": header_image},
+    )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert sorted(body) == ["error", "message"]
+    assert body["error"] == INVALID_INPUT
+    assert body["message"] == InvalidHeaderImageError.message
+    # No raw payload, exception text, or internal detail reaches the client.
+    assert "b64decode" not in response.text
+    assert "Traceback" not in response.text
+
+
+@pytest.mark.parametrize(
+    "header_image",
+    [123, ["image"], {"base64": "value"}],
+    ids=["number", "list", "object"],
+)
+def test_non_string_header_image_is_invalid_input(
+    client: TestClient, header_image: object
+) -> None:
+    response = _post(
+        client,
+        text=PERSIAN_TEXT,
+        options={"header_image_base64": header_image},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == INVALID_INPUT
 
 
 # --- Invalid input --------------------------------------------------------- #

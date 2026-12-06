@@ -337,6 +337,43 @@ body {
   cursor: not-allowed;
 }
 
+.settings__header-image {
+  width: 100%;
+}
+
+.settings__header-image input[type="file"] {
+  width: 100%;
+  font: inherit;
+  color: #1f2328;
+}
+
+.settings__image {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.5rem;
+  background: #f6f8fa;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+}
+
+.settings__image-preview {
+  max-width: 10rem;
+  max-height: 3rem;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.settings__image-name {
+  flex: 1 1 8rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+  color: #1f2328;
+}
+
 .settings__checks {
   display: flex;
   flex-wrap: wrap;

@@ -24,7 +24,22 @@ export const EXPORT_DIALOG_TITLE = "تنظیمات فایل ورد";
 export const EXPORT_CONFIRM_LABEL = "ساخت و دریافت فایل";
 export const EXPORT_CANCEL_LABEL = "انصراف";
 
+export const HEADER_IMAGE_LABEL = "سربرگ صفحات (اختیاری)";
+export const HEADER_IMAGE_REMOVE_LABEL = "حذف تصویر";
+export const HEADER_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+export const HEADER_IMAGE_TYPE_MESSAGE = "فقط تصویر PNG یا JPEG پذیرفته می‌شود.";
+export const HEADER_IMAGE_SIZE_MESSAGE = "حجم تصویر باید حداکثر ۲ مگابایت باشد.";
+export const HEADER_IMAGE_READ_MESSAGE = "خواندن تصویر ممکن نشد؛ لطفاً دوباره تلاش کنید.";
+
 const CLOSE_LABEL = "بستن";
+const HEADER_IMAGE_ACCEPT = "image/png,image/jpeg,.png,.jpg,.jpeg";
+const HEADER_IMAGE_TYPES = ["image/png", "image/jpeg"];
+
+interface SelectedHeaderImage {
+  name: string;
+  base64: string;
+  previewUrl: string;
+}
 
 const FONT_OPTIONS: ReadonlyArray<{ value: ExportFont; label: string }> = [
   { value: "Vazirmatn", label: "وزیرمتن" },
@@ -56,8 +71,11 @@ const PAGE_NUMBER_POSITIONS: ReadonlyArray<{
 ];
 
 interface ExportSettingsDialogProps {
-  /** Called with the chosen options when the user confirms the export. */
-  onConfirm: (options: ExportOptions) => void;
+  /**
+   * Called with the chosen options when the user confirms the export, plus the
+   * optional Base64 letterhead image (without a data-URL prefix).
+   */
+  onConfirm: (options: ExportOptions, headerImageBase64?: string) => void;
   /** Called when the user cancels; no request may be sent. */
   onDismiss: () => void;
 }
@@ -67,7 +85,12 @@ export default function ExportSettingsDialog({
   onDismiss,
 }: ExportSettingsDialogProps) {
   const [options, setOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
+  const [headerImage, setHeaderImage] = useState<SelectedHeaderImage | null>(
+    null,
+  );
+  const [headerImageError, setHeaderImageError] = useState("");
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Escape closes the dialog without exporting.
   useEffect(() => {
@@ -93,9 +116,55 @@ export default function ExportSettingsDialog({
     [],
   );
 
+  const clearHeaderImage = useCallback(() => {
+    setHeaderImage(null);
+    setHeaderImageError("");
+    // Reset the input so choosing the same file again still fires a change.
+    if (fileInputRef.current !== null) {
+      fileInputRef.current.value = "";
+    }
+  }, []);
+
+  const handleHeaderImageChange = (file: File | undefined) => {
+    if (file === undefined) {
+      return;
+    }
+
+    setHeaderImageError("");
+
+    if (!HEADER_IMAGE_TYPES.includes(file.type)) {
+      setHeaderImage(null);
+      setHeaderImageError(HEADER_IMAGE_TYPE_MESSAGE);
+      return;
+    }
+
+    if (file.size > HEADER_IMAGE_MAX_BYTES) {
+      setHeaderImage(null);
+      setHeaderImageError(HEADER_IMAGE_SIZE_MESSAGE);
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      const base64 = dataUrl.split(",")[1] ?? "";
+      if (base64 === "") {
+        setHeaderImage(null);
+        setHeaderImageError(HEADER_IMAGE_READ_MESSAGE);
+        return;
+      }
+      setHeaderImage({ name: file.name, base64, previewUrl: dataUrl });
+    };
+    reader.onerror = () => {
+      setHeaderImage(null);
+      setHeaderImageError(HEADER_IMAGE_READ_MESSAGE);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    onConfirm(options);
+    onConfirm(options, headerImage?.base64);
   };
 
   return (
@@ -220,6 +289,45 @@ export default function ExportSettingsDialog({
                 ))}
               </select>
             </div>
+          </div>
+
+          <div className="settings__field settings__header-image">
+            <label htmlFor="export-header-image">{HEADER_IMAGE_LABEL}</label>
+            <input
+              ref={fileInputRef}
+              id="export-header-image"
+              type="file"
+              accept={HEADER_IMAGE_ACCEPT}
+              aria-describedby="export-header-image-help"
+              aria-invalid={headerImageError !== ""}
+              onChange={(event) => handleHeaderImageChange(event.target.files?.[0])}
+            />
+            <p id="export-header-image-help" className="settings__note">
+              تصویر PNG یا JPEG تا ۲ مگابایت؛ تصویر در سربرگ همهٔ صفحه‌ها تکرار
+              می‌شود.
+            </p>
+            {headerImageError !== "" && (
+              <p className="field-error" role="alert">
+                {headerImageError}
+              </p>
+            )}
+            {headerImage !== null && (
+              <div className="settings__image">
+                <img
+                  className="settings__image-preview"
+                  src={headerImage.previewUrl}
+                  alt={`پیش‌نمای ${headerImage.name}`}
+                />
+                <span className="settings__image-name">{headerImage.name}</span>
+                <button
+                  type="button"
+                  className="button--ghost"
+                  onClick={clearHeaderImage}
+                >
+                  {HEADER_IMAGE_REMOVE_LABEL}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="settings__checks">
