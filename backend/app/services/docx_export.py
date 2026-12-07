@@ -192,13 +192,18 @@ def _enable_toggle(parent, tag: str, order: Sequence[str]):
     return element
 
 
-def _format_run_properties(rPr: CT_RPr, *, font: str, font_size_pt: int) -> None:
+def _format_run_properties(
+    rPr: CT_RPr, *, font: str, font_size_pt: int, bold: bool = False
+) -> None:
     """Apply the Complex Script formatting a Persian run needs.
 
     ``w:rFonts w:cs`` and ``w:szCs`` are mandatory: Word selects the complex
     script font slot and size for Persian characters, and ``w:sz`` alone is
     ignored for them. ``w:rtl`` makes the run right-to-left and ``w:lang
     w:bidi`` marks it as Persian.
+
+    ``bold`` sets ``w:b`` and ``w:bCs``: the complex-script bold property is the
+    one Word uses for Persian text, so an ordinary ``w:b`` alone is not enough.
     """
     rFonts = _get_or_add_child(rPr, "w:rFonts", _RPR_ORDER)
     for attribute in _THEME_FONT_ATTRIBUTES:
@@ -212,6 +217,10 @@ def _format_run_properties(rPr: CT_RPr, *, font: str, font_size_pt: int) -> None
 
     _enable_toggle(rPr, "w:rtl", _RPR_ORDER)
     _get_or_add_child(rPr, "w:lang", _RPR_ORDER).set(qn("w:bidi"), BIDI_LANGUAGE)
+
+    if bold:
+        _enable_toggle(rPr, "w:b", _RPR_ORDER)
+        _enable_toggle(rPr, "w:bCs", _RPR_ORDER)
 
 
 # --- Optional header image -------------------------------------------------- #
@@ -370,12 +379,17 @@ def _apply_paragraph_format(
 
 
 def _add_text_run(
-    paragraph: Paragraph, text: str, *, font: str, font_size_pt: int
+    paragraph: Paragraph,
+    text: str,
+    *,
+    font: str,
+    font_size_pt: int,
+    bold: bool = False,
 ) -> None:
     """Append ``text`` as one formatted, right-to-left run."""
     run = paragraph.add_run(text)
     _format_run_properties(
-        run._r.get_or_add_rPr(), font=font, font_size_pt=font_size_pt
+        run._r.get_or_add_rPr(), font=font, font_size_pt=font_size_pt, bold=bold
     )
 
 
@@ -488,6 +502,72 @@ def _split_paragraphs(text: str) -> list[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
+def new_formatted_document(options: ExportOptions) -> tuple[DocumentType, Section]:
+    """Start a document with the shared RTL, page, and header-image setup.
+
+    Every Word document the API produces starts here, so the single-document
+    export and the chapter merge cannot apply the document-level settings
+    differently.
+    """
+    document = Document()
+    _apply_document_defaults(
+        document, font=options.font, font_size_pt=options.font_size
+    )
+
+    section = document.sections[0]
+    _configure_section(section, options)
+
+    header_image = _decode_header_image(options.header_image_base64)
+    if header_image is not None:
+        _add_header_image(section, options=options, image_bytes=header_image)
+
+    return document, section
+
+
+def add_body_paragraph(
+    document: DocumentType,
+    text: str,
+    options: ExportOptions,
+    *,
+    justification: str | None = None,
+    bold: bool = False,
+) -> Paragraph:
+    """Append one formatted body paragraph; ``text`` may be empty."""
+    paragraph = document.add_paragraph()
+    _apply_paragraph_format(
+        paragraph,
+        justification=(
+            justification
+            if justification is not None
+            else JUSTIFICATION[options.alignment]
+        ),
+        font=options.font,
+        font_size_pt=options.font_size,
+        line_spacing=options.line_spacing,
+    )
+    if text:
+        _add_text_run(
+            paragraph,
+            text,
+            font=options.font,
+            font_size_pt=options.font_size,
+            bold=bold,
+        )
+    return paragraph
+
+
+def finalize_document(
+    document: DocumentType, section: Section, options: ExportOptions
+) -> bytes:
+    """Add the optional footer page numbers and return the saved bytes."""
+    if options.page_numbers:
+        _add_page_numbers(section, options)
+
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
 class DocxExportService:
     """Builds the downloadable Word document from corrected text."""
 
@@ -497,41 +577,12 @@ class DocxExportService:
         ``text`` is already validated and non-empty. Each line of it becomes one
         right-to-left paragraph; a blank line becomes an empty paragraph.
         """
-        document = Document()
-        _apply_document_defaults(
-            document, font=options.font, font_size_pt=options.font_size
-        )
-
-        section = document.sections[0]
-        _configure_section(section, options)
-
-        header_image = _decode_header_image(options.header_image_base64)
-        if header_image is not None:
-            _add_header_image(section, options=options, image_bytes=header_image)
+        document, section = new_formatted_document(options)
 
         for line in _split_paragraphs(text):
-            paragraph = document.add_paragraph()
-            _apply_paragraph_format(
-                paragraph,
-                justification=JUSTIFICATION[options.alignment],
-                font=options.font,
-                font_size_pt=options.font_size,
-                line_spacing=options.line_spacing,
-            )
-            if line:
-                _add_text_run(
-                    paragraph,
-                    line,
-                    font=options.font,
-                    font_size_pt=options.font_size,
-                )
+            add_body_paragraph(document, line, options)
 
-        if options.page_numbers:
-            _add_page_numbers(section, options)
-
-        buffer = BytesIO()
-        document.save(buffer)
-        return buffer.getvalue()
+        return finalize_document(document, section, options)
 
 
 def get_docx_export_service() -> DocxExportService:

@@ -108,6 +108,24 @@ class InvalidHeaderImageError(CorrectionError):
     )
 
 
+class InvalidMergeInputError(CorrectionError):
+    """The chapter list, metadata, or one uploaded Word file is not usable."""
+
+    code = INVALID_INPUT
+    http_status = status.HTTP_400_BAD_REQUEST
+    message = (
+        "اطلاعات فصل‌ها نامعتبر است؛ برای هر فصل یک عنوان و یک فایل Word معتبر لازم است."
+    )
+
+
+class MergeTooLargeError(CorrectionError):
+    """The uploaded chapter files exceed the per-file or total size limit."""
+
+    code = INVALID_INPUT
+    http_status = status.HTTP_400_BAD_REQUEST
+    message = "حجم فایل‌های ارسالی بیش از حد مجاز است."
+
+
 class ProviderUnavailableError(CorrectionError):
     """The LLM provider could not be reached or returned a server error."""
 

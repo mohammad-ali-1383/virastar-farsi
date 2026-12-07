@@ -21,6 +21,8 @@ import {
 } from "./api";
 
 export const EXPORT_DIALOG_TITLE = "تنظیمات فایل ورد";
+export const EXPORT_DIALOG_DESCRIPTION =
+  "ظاهر فایل Word را انتخاب کنید؛ فایل با متن اصلاح‌شده ساخته می‌شود.";
 export const EXPORT_CONFIRM_LABEL = "ساخت و دریافت فایل";
 export const EXPORT_CANCEL_LABEL = "انصراف";
 
@@ -78,11 +80,17 @@ interface ExportSettingsDialogProps {
   onConfirm: (options: ExportOptions, headerImageBase64?: string) => void;
   /** Called when the user cancels; no request may be sent. */
   onDismiss: () => void;
+  /**
+   * Optional explanatory line, so the chapter merge can reuse this exact modal
+   * with wording that describes a merged document instead of a correction.
+   */
+  description?: string;
 }
 
 export default function ExportSettingsDialog({
   onConfirm,
   onDismiss,
+  description = EXPORT_DIALOG_DESCRIPTION,
 }: ExportSettingsDialogProps) {
   const [options, setOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
   const [headerImage, setHeaderImage] = useState<SelectedHeaderImage | null>(
@@ -177,9 +185,7 @@ export default function ExportSettingsDialog({
         onClick={(event) => event.stopPropagation()}
       >
         <h2 id="export-settings-title">{EXPORT_DIALOG_TITLE}</h2>
-        <p className="dialog__text">
-          ظاهر فایل Word را انتخاب کنید؛ فایل با متن اصلاح‌شده ساخته می‌شود.
-        </p>
+        <p className="dialog__text">{description}</p>
 
         <form className="settings" onSubmit={handleSubmit}>
           <div className="settings__grid">

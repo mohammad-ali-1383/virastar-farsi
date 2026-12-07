@@ -11,9 +11,23 @@ export const MAX_TEXT_LENGTH = 1000;
 const DEFAULT_API_BASE_URL = "http://localhost:8000";
 const CORRECT_PATH = "/api/v1/correct";
 const EXPORT_DOCX_PATH = "/api/v1/export-docx";
+const MERGE_DOCX_PATH = "/api/v1/merge-docx";
 
 /** Suggested filename of the generated Word file (`word-export-spec.md`). */
 export const EXPORT_FILENAME = "virastar-export.docx";
+
+/** Suggested filename of the merged chapter document. */
+export const MERGE_FILENAME = "virastar-merged.docx";
+
+/** Chapter limits of the merge feature (`word-merge-spec.md`). */
+export const MIN_MERGE_CHAPTERS = 2;
+export const MAX_MERGE_CHAPTERS = 20;
+
+/** Per-file size limit; mirrored by the backend (10 MiB). */
+export const MAX_CHAPTER_FILE_BYTES = 10 * 1024 * 1024;
+
+/** Aggregate upload limit; mirrored by the backend (40 MiB). */
+export const MAX_MERGE_TOTAL_BYTES = 40 * 1024 * 1024;
 
 /** Shown when the request never reached the backend. */
 export const NETWORK_ERROR_MESSAGE =
@@ -212,6 +226,72 @@ export async function requestDocxExport(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    });
+  } catch {
+    throw new CorrectionApiError("NETWORK_ERROR", NETWORK_ERROR_MESSAGE);
+  }
+
+  if (!response.ok) {
+    throw extractError(await readJson(response));
+  }
+
+  try {
+    return await response.blob();
+  } catch {
+    throw new CorrectionApiError("INTERNAL_ERROR", UNEXPECTED_ERROR_MESSAGE);
+  }
+}
+
+/** One chapter of the merge request: a user title and the selected file. */
+export interface MergeChapterInput {
+  title: string;
+  file: File;
+}
+
+/**
+ * Send the ordered chapters and the chosen export options to
+ * `POST /api/v1/merge-docx` and resolve with the merged `.docx` file.
+ *
+ * The body is multipart: `chapters` carries the JSON metadata where every
+ * `file_index` points at the matching upload in `chapter_files`, and `options`
+ * carries the same formatting options as the single-document export. The
+ * `chapters` array order is the user's displayed order, which the backend
+ * preserves in the output document.
+ */
+export async function requestDocxMerge(
+  chapters: MergeChapterInput[],
+  options: ExportOptions,
+  headerImageBase64?: string | null,
+): Promise<Blob> {
+  const form = new FormData();
+  form.append(
+    "chapters",
+    JSON.stringify(
+      chapters.map((chapter, index) => ({
+        title: chapter.title,
+        file_index: index,
+      })),
+    ),
+  );
+  for (const chapter of chapters) {
+    form.append("chapter_files", chapter.file, chapter.file.name);
+  }
+  form.append(
+    "options",
+    JSON.stringify(
+      headerImageBase64 != null && headerImageBase64 !== ""
+        ? { ...options, header_image_base64: headerImageBase64 }
+        : options,
+    ),
+  );
+
+  let response: Response;
+
+  try {
+    // No Content-Type header: the browser sets the multipart boundary itself.
+    response = await fetch(`${apiBaseUrl()}${MERGE_DOCX_PATH}`, {
+      method: "POST",
+      body: form,
     });
   } catch {
     throw new CorrectionApiError("NETWORK_ERROR", NETWORK_ERROR_MESSAGE);
