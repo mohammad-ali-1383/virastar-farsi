@@ -114,6 +114,23 @@ class ExportDocxRequest(BaseModel):
     )
 
 
+class MergeChapter(BaseModel):
+    """One chapter entry of ``POST /api/v1/merge-docx``.
+
+    ``chapters`` is a JSON string form field, so the model is the single
+    definition of the chapter metadata. ``file_index`` refers to the position of
+    the matching file in the multipart ``chapter_files`` list, which keeps every
+    title unambiguously attached to exactly one upload.
+    """
+
+    title: str = Field(description="User-supplied chapter title.")
+    file_index: int = Field(
+        ge=0,
+        strict=True,
+        description="Zero-based index of this chapter's file in chapter_files.",
+    )
+
+
 class ErrorResponse(BaseModel):
     """Error body shared by every documented error code."""
 

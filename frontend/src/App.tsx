@@ -11,6 +11,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 
 import ExportSettingsDialog from "./ExportSettingsDialog";
 import StyleDialog from "./StyleDialog";
+import WordMerge from "./WordMerge";
+import { downloadBlob } from "./download";
 import {
   CorrectionApiError,
   EXPORT_FILENAME,
@@ -32,25 +34,10 @@ const EXPORT_ERROR_MESSAGE = "ساخت فایل ورد ممکن نشد. لطفا
 const EXPORT_LOADING_LABEL = "در حال ساخت فایل…";
 const EXPORT_LABEL = "دریافت فایل ورد";
 
-/**
- * Save a generated file under `filename` without leaving the page.
- *
- * The object URL is revoked asynchronously: the click that starts the download
- * reads it in the browser, and revoking it in the same tick is not reliable in
- * every browser.
- */
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
 export default function App() {
+  // The two public features share the page shell; the Word export settings are
+  // reused by both, but only the visible section ever sends work to the API.
+  const [view, setView] = useState<"correct" | "merge">("correct");
   const [text, setText] = useState("");
   const [status, setStatus] = useState<Status>("idle");
   const [correctedText, setCorrectedText] = useState("");
@@ -224,105 +211,130 @@ export default function App() {
         </p>
       </header>
 
-      <form className="form" onSubmit={handleSubmit} noValidate>
-        <label className="form__label" htmlFor="source-text">
-          متن شما
-        </label>
-        <textarea
-          id="source-text"
-          className="form__textarea"
-          value={text}
-          onChange={(event) => handleTextChange(event.target.value)}
-          placeholder="متن فارسی خود را اینجا بنویسید…"
-          dir="rtl"
-          disabled={isLoading}
-          aria-describedby="text-counter"
-          aria-invalid={isTooLong}
-        />
+      <nav className="app__nav" aria-label="بخش‌های سایت">
+        <button
+          type="button"
+          className={view === "correct" ? "tab tab--active" : "tab"}
+          aria-current={view === "correct" ? "page" : undefined}
+          onClick={() => setView("correct")}
+        >
+          ویراستاری متن
+        </button>
+        <button
+          type="button"
+          className={view === "merge" ? "tab tab--active" : "tab"}
+          aria-current={view === "merge" ? "page" : undefined}
+          onClick={() => setView("merge")}
+        >
+          ادغام فصل‌های Word
+        </button>
+      </nav>
 
-        <div className="form__meta">
-          <p
-            id="text-counter"
-            className={isTooLong ? "counter counter--over" : "counter"}
-            aria-live="polite"
-          >
-            {characterCount} / {MAX_TEXT_LENGTH}
-          </p>
-          {inlineError !== "" && (
-            <p className="field-error" role="alert">
-              {inlineError}
-            </p>
-          )}
-        </div>
+      {view === "merge" ? (
+        <WordMerge />
+      ) : (
+        <>
+          <form className="form" onSubmit={handleSubmit} noValidate>
+            <label className="form__label" htmlFor="source-text">
+              متن شما
+            </label>
+            <textarea
+              id="source-text"
+              className="form__textarea"
+              value={text}
+              onChange={(event) => handleTextChange(event.target.value)}
+              placeholder="متن فارسی خود را اینجا بنویسید…"
+              dir="rtl"
+              disabled={isLoading}
+              aria-describedby="text-counter"
+              aria-invalid={isTooLong}
+            />
 
-        <div className="actions">
-          <button type="submit" className="button" disabled={!canSubmit}>
-            {isLoading ? "در حال اصلاح…" : "اصلاح متن"}
-          </button>
-        </div>
-      </form>
-
-      {styleOpen && (
-        <StyleDialog onChoose={handleStyleChoice} onDismiss={handleStyleDismiss} />
-      )}
-
-      {exportOpen && (
-        <ExportSettingsDialog
-          onConfirm={handleExportConfirm}
-          onDismiss={handleExportDismiss}
-        />
-      )}
-
-      {status === "error" && errorMessage !== "" && (
-        <p className="error" role="alert">
-          {errorMessage}
-        </p>
-      )}
-
-      {status === "success" && correctedText !== "" && (
-        <section className="result">
-          <div className="result__header">
-            <h2>متن اصلاح‌شده</h2>
-            <div className="result__actions">
-              <button type="button" className="button--ghost" onClick={handleCopy}>
-                کپی
-              </button>
-              <button
-                type="button"
-                className="button--ghost"
-                onClick={() => setExportOpen(true)}
-                disabled={exportState === "loading"}
-                aria-haspopup="dialog"
+            <div className="form__meta">
+              <p
+                id="text-counter"
+                className={isTooLong ? "counter counter--over" : "counter"}
+                aria-live="polite"
               >
-                {exportState === "loading" ? EXPORT_LOADING_LABEL : EXPORT_LABEL}
+                {characterCount} / {MAX_TEXT_LENGTH}
+              </p>
+              {inlineError !== "" && (
+                <p className="field-error" role="alert">
+                  {inlineError}
+                </p>
+              )}
+            </div>
+
+            <div className="actions">
+              <button type="submit" className="button" disabled={!canSubmit}>
+                {isLoading ? "در حال اصلاح…" : "اصلاح متن"}
               </button>
             </div>
-          </div>
-          <p className="result__text" dir="rtl">
-            {correctedText}
-          </p>
-          {copyState === "copied" && (
-            <p className="copy-status" role="status">
-              متن اصلاح‌شده کپی شد.
-            </p>
-          )}
-          {copyState === "error" && (
-            <p className="copy-status copy-status--error" role="alert">
-              {COPY_ERROR_MESSAGE}
-            </p>
-          )}
-          {exportState === "error" && exportError !== "" && (
-            <p className="copy-status copy-status--error" role="alert">
-              {exportError}
-            </p>
-          )}
-        </section>
-      )}
+          </form>
 
-      {status === "success" && correctedText !== "" && modelUsed !== "" && (
-        <p className="result-model" dir="rtl">
-          ویرایش‌شده با مدل: {modelUsed}
-        </p>
+          {styleOpen && (
+            <StyleDialog onChoose={handleStyleChoice} onDismiss={handleStyleDismiss} />
+          )}
+
+          {exportOpen && (
+            <ExportSettingsDialog
+              onConfirm={handleExportConfirm}
+              onDismiss={handleExportDismiss}
+            />
+          )}
+
+          {status === "error" && errorMessage !== "" && (
+            <p className="error" role="alert">
+              {errorMessage}
+            </p>
+          )}
+
+          {status === "success" && correctedText !== "" && (
+            <section className="result">
+              <div className="result__header">
+                <h2>متن اصلاح‌شده</h2>
+                <div className="result__actions">
+                  <button type="button" className="button--ghost" onClick={handleCopy}>
+                    کپی
+                  </button>
+                  <button
+                    type="button"
+                    className="button--ghost"
+                    onClick={() => setExportOpen(true)}
+                    disabled={exportState === "loading"}
+                    aria-haspopup="dialog"
+                  >
+                    {exportState === "loading" ? EXPORT_LOADING_LABEL : EXPORT_LABEL}
+                  </button>
+                </div>
+              </div>
+              <p className="result__text" dir="rtl">
+                {correctedText}
+              </p>
+              {copyState === "copied" && (
+                <p className="copy-status" role="status">
+                  متن اصلاح‌شده کپی شد.
+                </p>
+              )}
+              {copyState === "error" && (
+                <p className="copy-status copy-status--error" role="alert">
+                  {COPY_ERROR_MESSAGE}
+                </p>
+              )}
+              {exportState === "error" && exportError !== "" && (
+                <p className="copy-status copy-status--error" role="alert">
+                  {exportError}
+                </p>
+              )}
+            </section>
+          )}
+
+          {status === "success" && correctedText !== "" && modelUsed !== "" && (
+            <p className="result-model" dir="rtl">
+              ویرایش‌شده با مدل: {modelUsed}
+            </p>
+          )}
+        </>
       )}
     </main>
   );
