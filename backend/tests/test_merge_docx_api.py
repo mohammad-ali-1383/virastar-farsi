@@ -91,6 +91,21 @@ def _paragraphs(response) -> list[str]:
     return [paragraph.text for paragraph in Document(io.BytesIO(response.content)).paragraphs]
 
 
+# The TOC page adds a title paragraph followed by one cached TOC entry per
+# chapter; the chapter body starts at the first Heading 1 paragraph.
+def _body_start(response) -> int:
+    paragraphs = Document(io.BytesIO(response.content)).paragraphs
+    return next(
+        index
+        for index, paragraph in enumerate(paragraphs)
+        if paragraph.style.name == "Heading 1"
+    )
+
+
+def _body_paragraphs(response) -> list[str]:
+    return _paragraphs(response)[_body_start(response):]
+
+
 def _part(content: bytes, name: str) -> bytes:
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         return archive.read(name)
@@ -148,7 +163,7 @@ def test_titles_paragraphs_and_order_follow_the_request(client: TestClient) -> N
         [first, second, third],
     )
 
-    assert _paragraphs(response) == [
+    assert _body_paragraphs(response) == [
         "فصل یک",
         "اول-۱",
         "اول-۲",
@@ -170,7 +185,7 @@ def test_separators_appear_only_between_chapters(client: TestClient) -> None:
         [_docx(["۱"]), _docx(["۲"]), _docx(["۳"])],
     )
 
-    paragraphs = _paragraphs(response)
+    paragraphs = _body_paragraphs(response)
     assert paragraphs.count("—") == 2
     assert paragraphs[0] != "—"
     assert paragraphs[-1] != "—"
@@ -191,7 +206,7 @@ def test_file_index_decides_the_order_not_the_upload_order(client: TestClient) -
         [_docx(["متن الف"]), _docx(["متن ب"])],
     )
 
-    assert _paragraphs(response) == ["ب", "متن ب", "—", "الف", "متن الف"]
+    assert _body_paragraphs(response) == ["ب", "متن ب", "—", "الف", "متن الف"]
 
 
 def test_titles_are_headings_with_complex_script_bold(client: TestClient) -> None:
@@ -202,7 +217,7 @@ def test_titles_are_headings_with_complex_script_bold(client: TestClient) -> Non
     )
 
     body = _part(response.content, "word/document.xml")
-    first_paragraph = Document(io.BytesIO(response.content)).paragraphs[0]
+    first_paragraph = Document(io.BytesIO(response.content)).paragraphs[_body_start(response)]
     runs = first_paragraph.runs
     assert len(runs) == 1
     rPr = runs[0]._r.find(qn("w:rPr"))
@@ -216,7 +231,7 @@ def test_titles_are_headings_with_complex_script_bold(client: TestClient) -> Non
     assert pPr.find(qn("w:jc")).get(qn("w:val")) == "start"
 
     # The em-dash separator is centered.
-    separator = Document(io.BytesIO(response.content)).paragraphs[2]
+    separator = Document(io.BytesIO(response.content)).paragraphs[_body_start(response) + 2]
     separator_pPr = separator._p.find(qn("w:pPr"))
     assert separator_pPr.find(qn("w:jc")).get(qn("w:val")) == "center"
 
@@ -230,7 +245,7 @@ def test_correction_length_limit_does_not_apply_to_merge(client: TestClient) -> 
     )
 
     assert response.status_code == 200
-    assert _paragraphs(response)[1] == long_paragraph
+    assert _body_paragraphs(response)[1] == long_paragraph
 
 
 def test_route_is_registered_and_documented(client: TestClient) -> None:
@@ -239,6 +254,146 @@ def test_route_is_registered_and_documented(client: TestClient) -> None:
 
     assert operation["responses"].keys() == {"200", "400", "500"}
     assert DOCX_MEDIA_TYPE in operation["responses"]["200"]["content"]
+
+
+# --- Table of contents and headings --------------------------------------- #
+
+
+def test_toc_shows_chapter_titles_before_the_chapters(client: TestClient) -> None:
+    response = _post(
+        client,
+        _chapters("فصل اول", "فصل دوم"),
+        [_docx(["متن"]), _docx(["متن"])],
+    )
+
+    paragraphs = Document(io.BytesIO(response.content)).paragraphs
+    assert paragraphs[0].text == "فهرست مطالب"
+    # The TOC entries are real paragraphs, not an empty field result.
+    assert [
+        paragraph.text.rstrip("\t") for paragraph in paragraphs[1:3]
+    ] == ["فصل اول", "فصل دوم"]
+    assert _body_start(response) == 3
+    assert paragraphs[3].text == "فصل اول"
+    assert paragraphs[3].style.name == "Heading 1"
+
+
+def test_toc_field_has_cached_entries_and_asks_word_to_update(
+    client: TestClient,
+) -> None:
+    response = _post(
+        client,
+        _chapters("فصل اول", "فصل دوم"),
+        [_docx(["متن"]), _docx(["متن"])],
+    )
+
+    paragraphs = Document(io.BytesIO(response.content)).paragraphs
+    first_entry = paragraphs[1]._p.xml
+    last_entry = paragraphs[2]._p.xml
+    assert 'w:fldCharType="begin"' in first_entry
+    assert 'w:fldCharType="separate"' in first_entry
+    assert 'w:dirty="true"' in first_entry
+    assert ' TOC \\o "1-1" \\h \\z \\u ' in first_entry
+    assert 'w:fldCharType="end"' in last_entry
+    # The TOC field ends before the chapter headings.
+    assert 'w:fldCharType' not in paragraphs[3]._p.xml
+    assert b"w:updateFields" in _part(response.content, "word/settings.xml")
+
+
+def test_toc_entries_reference_chapter_bookmarks_with_page_fields(
+    client: TestClient,
+) -> None:
+    response = _post(
+        client,
+        _chapters("فصل اول", "فصل دوم"),
+        [_docx(["متن"]), _docx(["متن"])],
+    )
+
+    document = Document(io.BytesIO(response.content))
+    headings = [
+        paragraph
+        for paragraph in document.paragraphs
+        if paragraph.style.name == "Heading 1"
+    ]
+    bookmarks = []
+    for heading in headings:
+        starts = heading._p.findall(qn("w:bookmarkStart"))
+        assert len(starts) == 1
+        bookmarks.append(starts[0].get(qn("w:name")))
+    assert len(set(bookmarks)) == len(bookmarks) == 2
+
+    entries = document.paragraphs[1:3]
+    assert [entry.text.rstrip("\t") for entry in entries] == [
+        "فصل اول",
+        "فصل دوم",
+    ]
+    for entry, title, bookmark in zip(entries, ["فصل اول", "فصل دوم"], bookmarks):
+        xml = entry._p.xml
+        assert "w:fldCharType=\"begin\"" in xml
+        assert "w:fldCharType=\"separate\"" in xml
+        assert "w:fldCharType=\"end\"" in xml
+        assert f' PAGEREF {bookmark} \\h ' in xml
+
+        # The title is an internal Word hyperlink to the chapter bookmark,
+        # placed before the tab and page reference.
+        hyperlinks = entry._p.findall(qn("w:hyperlink"))
+        assert len(hyperlinks) == 1
+        assert hyperlinks[0].get(qn("w:anchor")) == bookmark
+        assert "".join(
+            node.text or "" for node in hyperlinks[0].iter(qn("w:t"))
+        ) == title
+        children = list(entry._p)
+        hyperlink_index = children.index(hyperlinks[0])
+        assert any(
+            child.tag == qn("w:r") and child.find(qn("w:tab")) is not None
+            for child in children[hyperlink_index + 1 :]
+        )
+    # No page number is guessed or hardcoded: the entry text is exactly the
+    # chapter title (the cached PAGEREF result is empty), and Word fills in the
+    # real page number from the bookmark when it updates fields.
+    assert [entry.text.rstrip("\t") for entry in entries] == [
+        heading.text for heading in headings
+    ]
+
+
+def test_chapter_titles_use_heading_1_in_selected_order(client: TestClient) -> None:
+    chapters = [
+        {"title": "ب", "file_index": 1},
+        {"title": "الف", "file_index": 0},
+    ]
+    response = _post(client, chapters, [_docx(["متن الف"]), _docx(["متن ب"])])
+
+    document = Document(io.BytesIO(response.content))
+    headings = [
+        paragraph
+        for paragraph in document.paragraphs
+        if paragraph.style.name == "Heading 1"
+    ]
+    assert [paragraph.text for paragraph in headings] == ["ب", "الف"]
+    # The TOC entries follow the same selected order.
+    assert [
+        paragraph.text.rstrip("\t") for paragraph in document.paragraphs[1:3]
+    ] == ["ب", "الف"]
+    assert document.paragraphs[0].style.name != "Heading 1"
+
+
+def test_first_chapter_heading_starts_on_a_new_page(client: TestClient) -> None:
+    response = _post(
+        client,
+        _chapters("فصل اول", "فصل دوم"),
+        [_docx(["متن"]), _docx(["متن"])],
+    )
+
+    document = Document(io.BytesIO(response.content))
+    headings = [
+        paragraph
+        for paragraph in document.paragraphs
+        if paragraph.style.name == "Heading 1"
+    ]
+    assert headings[0].paragraph_format.page_break_before is True
+    assert all(
+        paragraph.paragraph_format.page_break_before is not True
+        for paragraph in headings[1:]
+    )
 
 
 # --- Formatting ------------------------------------------------------------ #
@@ -270,7 +425,7 @@ def test_selected_options_are_applied_to_the_merged_document(
 
     body = _part(response.content, "word/document.xml")
     assert b'w:pgBorders' in body
-    first_rPr = document.paragraphs[0].runs[0]._r.find(qn("w:rPr"))
+    first_rPr = document.paragraphs[_body_start(response)].runs[0]._r.find(qn("w:rPr"))
     rFonts = first_rPr.find(qn("w:rFonts"))
     assert rFonts.get(qn("w:cs")) == "Tahoma"
     assert first_rPr.find(qn("w:szCs")).get(qn("w:val")) == "36"
@@ -373,8 +528,8 @@ def test_titles_are_trimmed_before_use(client: TestClient) -> None:
         [_docx(["متن"]), _docx(["متن"])],
     )
 
-    assert _paragraphs(response)[0] == "فصل اول"
-    assert "فصل دوم" in _paragraphs(response)
+    assert _body_paragraphs(response)[0] == "فصل اول"
+    assert "فصل دوم" in _body_paragraphs(response)
 
 
 def test_missing_file_for_a_chapter_is_rejected(client: TestClient) -> None:
